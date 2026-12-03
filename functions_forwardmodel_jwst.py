@@ -661,6 +661,11 @@ def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, 
         smoothing exponent eps_i of the two power laws (see grater_2hg_disk_model; eps = 2 is '2PowerLaws'). Set its
         prior with prior_ranges, e.g. {'eps_1': (0.5, 20.)}; eps_i <= 0 always returns -inf.
 
+    prior_ranges: dict or None
+        Priors on the parameters (keys as in pdict, see nring_parameters_to_pdict): (lower, upper) for uniform,
+        ('gaussian', mu, sigma) or ('gaussian', mu, sigma, lower, upper) for a (truncated) Gaussian. See lnprior.
+        The returned value is the log likelihood plus the log prior.
+
     wdb: winnie SpaceRDI object
         The forward-modeled RDI uses winnie's cached reference matrices (wdb._prepared_refmats), which a standard
         (forward_model=False) wdb.run_rdi builds for the crop, zones and RDI presets current at that time. Run one
@@ -691,8 +696,9 @@ def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, 
     pdict, Nrings = nring_parameters_to_pdict(parameters, h0=h0, gamma=gamma, backscattering=backscattering, ring_model=ring_model, ref_ring=ref_ring)
     Fi = pdict['flux'] # mJy
 
-    # apply priors
-    if priors(pdict, prior_ranges=prior_ranges):
+    # apply priors (uniform priors add 0, Gaussian priors add -0.5*((x-mu)/sigma)**2; see lnprior)
+    lp = lnprior(pdict, prior_ranges=prior_ranges)
+    if not np.isfinite(lp):
         return -np.inf  # Return negative infinity if any parameter is outside its prior range
     if ring_model == '2PowerLawsEps' and any(pdict[f'eps_{i+1}'] <= 0 for i in range(Nrings)):
         return -np.inf  # the power-law smoothing exponents must be positive
@@ -770,8 +776,8 @@ def lnprob_Nrings(parameters, rdi_reduc, roi, distance, pix_sr, crop_size=None, 
 
         return raw_model, fmrdi_reduc, wdb
 
-    # return the log of the likelihood, which is -0.5*chisq (up to an additive constant that we can ignore for optimization or MCMC sampling)
-    return -0.5 * chisq
+    # return the log of the posterior: log likelihood -0.5*chisq plus the log prior (up to additive constants that we can ignore for optimization or MCMC sampling)
+    return -0.5 * chisq + lp
 
 
 def promote_spacerdi_to_float64(wdb):
@@ -1228,20 +1234,57 @@ def model_rescale_factor(A, B, sig=None, mask=None):
         c = np.nansum(Amsk * Bmsk / (Smsk ** 2)) / np.nansum((Bmsk ** 2) / (Smsk ** 2))
     return c
 
+def lnprior(pdict, prior_ranges):
+    """
+    Log prior of the parameters in pdict (0 for parameters without a prior).
+
+    prior_ranges: dict or None, mapping a parameter name in pdict to its prior, given as either
+        (lower, upper)                                   uniform between lower and upper (as before)
+        ('uniform', lower, upper)                        the same, written explicitly
+        ('gaussian', mu, sigma)                          Gaussian with mean mu and standard deviation sigma
+        ('gaussian', mu, sigma, lower, upper)            Gaussian truncated to [lower, upper]
+        ('normal', ...) is accepted as an alias of 'gaussian'. Parameters not in pdict are ignored.
+    Priors are not normalised: a uniform prior adds 0 inside its range and a Gaussian adds -0.5*((x-mu)/sigma)**2,
+    as their normalisations are constants that do not affect fits or MCMC sampling. Returns -np.inf if any
+    parameter is outside its range.
+    """
+    if prior_ranges is None:
+        return 0.
+    lp = 0.
+    for key, prior in prior_ranges.items():
+        if key not in pdict: # check if the key exists in pdict to avoid KeyError
+            continue
+        x = pdict[key]
+        if isinstance(prior, str) or len(prior) == 0:
+            raise ValueError(f"prior for '{key}' must be a tuple, got {prior!r}")
+        kind = prior[0].lower() if isinstance(prior[0], str) else 'uniform'
+        args = prior[1:] if isinstance(prior[0], str) else prior
+        if kind == 'uniform':
+            if len(args) != 2:
+                raise ValueError(f"uniform prior for '{key}' needs (lower, upper), got {prior!r}")
+            lower, upper = args
+            if not (lower <= x <= upper):
+                return -np.inf
+        elif kind in ('gaussian', 'normal'):
+            if len(args) not in (2, 4):
+                raise ValueError(f"gaussian prior for '{key}' needs (mu, sigma) or (mu, sigma, lower, upper), got {prior!r}")
+            mu, sigma = args[:2]
+            if sigma <= 0:
+                raise ValueError(f"gaussian prior for '{key}' needs sigma > 0, got {sigma}")
+            if len(args) == 4 and not (args[2] <= x <= args[3]):
+                return -np.inf
+            lp += -0.5*((x - mu)/sigma)**2
+        else:
+            raise ValueError(f"unknown prior type '{prior[0]}' for '{key}' (use 'uniform' or 'gaussian')")
+    return lp
+
+
 def priors(pdict, prior_ranges):
     """
-    Define the prior ranges for the parameters.
-    Returns True if any parameter is outside its prior range, False otherwise.
+    Returns True if any parameter is outside its prior range (lnprior is -inf), False otherwise. See lnprior for
+    the format of prior_ranges.
     """
-    if prior_ranges==None:
-        prior_ranges={}
-
-    # Check if any parameter is outside its prior range
-    for key, (lower, upper) in prior_ranges.items():
-        if key in pdict: # check if the key exists in pdict to avoid KeyError
-            if not (lower <= pdict[key] <= upper):
-                return True
-    return False
+    return not np.isfinite(lnprior(pdict, prior_ranges))
 
 
 
